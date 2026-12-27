@@ -170,12 +170,6 @@ def generate_quiz(data: QuizRequest) -> QuizResponse | dict[str, Any]:
             if len(validated_quiz.questions) != 4:
                 raise ValueError("Quiz must contain exactly 4 questions.")
 
-            for question in validated_quiz.questions:
-                if len(question.options) != 4:
-                    raise ValueError("Each question must contain exactly 4 options.")
-                if not 0 <= question.correct_index < 4:
-                    raise ValueError("correct_index must be between 0 and 3.")
-
             log_event("OK", "Quiz generated and validated")
             return validated_quiz
 

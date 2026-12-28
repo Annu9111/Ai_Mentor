@@ -11,41 +11,184 @@ on:
       - unassigned
       - labeled
       - unlabeled
+  schedule:
+    # Daily reconciliation at 01:30 UTC (07:00 IST) as a backup for missed events
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+    inputs:
+      sync_mode:
+        description: "Which issues to import/sync"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - open_and_recent_closed
+          - assigned_only
+      include_closed:
+        description: "Include closed issues (applies to 'all' and 'assigned_only')"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
+  issues: read
+
+concurrency:
+  group: github-sheets-sync-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
-  sync-issue:
+  sync-issues:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Send issue to Google Sheets
+      - name: Sync GitHub issues to Google Sheets
         env:
           GOOGLE_SCRIPT_URL: ${{ secrets.GOOGLE_SCRIPT_URL }}
           GOOGLE_SYNC_TOKEN: ${{ secrets.GOOGLE_SYNC_TOKEN }}
-          REPOSITORY: ${{ github.event.repository.full_name }}
-          ISSUE_JSON: ${{ toJson(github.event.issue) }}
-
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SYNC_MODE: ${{ github.event.inputs.sync_mode || 'all' }}
+          INCLUDE_CLOSED: ${{ github.event.inputs.include_closed || 'true' }}
         run: |
-          set -e
+          set -euo pipefail
 
-          PAYLOAD=$(jq -n \
-            --arg token "$GOOGLE_SYNC_TOKEN" \
-            --arg repository "$REPOSITORY" \
-            --argjson issue "$ISSUE_JSON" \
-            '{
-              token: $token,
-              repository: $repository,
-              issue: $issue
-            }')
+          if [ -z "${GOOGLE_SCRIPT_URL:-}" ] || [ -z "${GOOGLE_SYNC_TOKEN:-}" ]; then
+            echo "Error: GOOGLE_SCRIPT_URL and GOOGLE_SYNC_TOKEN secrets must be configured."
+            exit 1
+          fi
 
-          RESPONSE=$(curl -sS -L --fail-with-body \
-            -X POST \
-            -H "Content-Type: application/json" \
-            --data "$PAYLOAD" \
-            "$GOOGLE_SCRIPT_URL")
+          synced_count=0
+          failed_count=0
 
-          echo "Google Sheets response: $RESPONSE"
+          sync_one_issue() {
+            local issue_json="$1"
+            local issue_number
+            issue_number=$(printf '%s' "$issue_json" | jq -r '.number // "unknown"')
 
-          echo "$RESPONSE" | jq -e '.success == true'
+            local attempt=1
+            local max_attempts=3
+            local backoff=2
+
+            while [ "$attempt" -le "$max_attempts" ]; do
+              local response=""
+              if response=$(
+                jq -cn \
+                  --arg token "$GOOGLE_SYNC_TOKEN" \
+                  --arg repository "$REPOSITORY" \
+                  --argjson issue "$issue_json" \
+                  '{
+                    token: $token,
+                    repository: $repository,
+                    issue: $issue
+                  }' | curl -sS -L --fail-with-body \
+                  --connect-timeout 15 \
+                  --max-time 45 \
+                  -X POST \
+                  -H "Content-Type: application/json" \
+                  --data-binary @- \
+                  "$GOOGLE_SCRIPT_URL" 2>&1
+              ); then
+                if printf '%s' "$response" | jq -e '.success == true' >/dev/null 2>&1; then
+                  synced_count=$((synced_count + 1))
+                  return 0
+                fi
+                echo "Attempt $attempt/$max_attempts: unexpected response for issue #$issue_number: $response"
+              else
+                echo "Attempt $attempt/$max_attempts: request failed for issue #$issue_number"
+              fi
+
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                sleep "$backoff"
+                backoff=$((backoff * 2))
+              fi
+              attempt=$((attempt + 1))
+            done
+
+            echo "Failed to sync issue #$issue_number after $max_attempts attempts."
+            failed_count=$((failed_count + 1))
+            return 1
+          }
+
+          fetch_and_sync_query() {
+            local query="$1"
+            local assigned_only="${2:-false}"
+            local page=1
+
+            while true; do
+              local url="https://api.github.com/repos/${REPOSITORY}/issues?${query}&per_page=100&page=${page}"
+              local page_json
+              page_json=$(
+                curl -sS --fail-with-body \
+                  -H "Accept: application/vnd.github+json" \
+                  -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                  -H "X-GitHub-Api-Version: 2022-11-28" \
+                  "$url"
+              )
+
+              local raw_count
+              raw_count=$(printf '%s' "$page_json" | jq 'length')
+              if [ "$raw_count" -eq 0 ]; then
+                break
+              fi
+
+              local jq_filter='.[] | select(.pull_request == null)'
+              if [ "$assigned_only" = "true" ]; then
+                jq_filter='.[] | select(.pull_request == null and (.assignee != null or ((.assignees // []) | length > 0)))'
+              fi
+
+              while IFS= read -r issue_line; do
+                [ -z "$issue_line" ] && continue
+                sync_one_issue "$issue_line" || true
+                sleep 0.2
+              done < <(printf '%s' "$page_json" | jq -c "$jq_filter")
+
+              if [ "$raw_count" -lt 100 ]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+          }
+
+          if [ "$EVENT_NAME" = "issues" ]; then
+            echo "Syncing single issue event from GitHub..."
+            issue_json=$(jq -c '.issue' "$GITHUB_EVENT_PATH")
+            sync_one_issue "$issue_json"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            since_iso=$(date -u -d "7 days ago" +"%Y-%m-%dT%H:%M:%SZ")
+            echo "Running daily reconciliation: all open issues + closed issues since $since_iso..."
+            fetch_and_sync_query "state=open&sort=updated&direction=asc" "false"
+            fetch_and_sync_query "state=closed&since=${since_iso}&sort=updated&direction=asc" "false"
+          else
+            echo "Running manual import (sync_mode=$SYNC_MODE, include_closed=$INCLUDE_CLOSED)..."
+            case "$SYNC_MODE" in
+              open_and_recent_closed)
+                since_iso=$(date -u -d "7 days ago" +"%Y-%m-%dT%H:%M:%SZ")
+                fetch_and_sync_query "state=open&sort=created&direction=asc" "false"
+                fetch_and_sync_query "state=closed&since=${since_iso}&sort=created&direction=asc" "false"
+                ;;
+              assigned_only)
+                issue_state="all"
+                [ "$INCLUDE_CLOSED" = "false" ] && issue_state="open"
+                fetch_and_sync_query "state=${issue_state}&sort=created&direction=asc" "true"
+                ;;
+              all|*)
+                issue_state="all"
+                [ "$INCLUDE_CLOSED" = "false" ] && issue_state="open"
+                fetch_and_sync_query "state=${issue_state}&sort=created&direction=asc" "false"
+                ;;
+            esac
+          fi
+
+          {
+            echo "### GitHub Issues → Google Sheets Sync"
+            echo "- **Trigger:** \`${EVENT_NAME}\`"
+            echo "- **Synced:** ${synced_count}"
+            echo "- **Failed:** ${failed_count}"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          echo "Sync complete. Synced: $synced_count, Failed: $failed_count"
+          [ "$failed_count" -eq 0 ]

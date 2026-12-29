@@ -31,3 +31,5 @@ Thumbs.db
 
 # Python test caches
 **/.pytest_cache
+
+**/.venv-py313-backup

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.schemas.provider import CodeExplanationLine, CodeIssue
+
 
 class APIRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -79,6 +81,15 @@ class ExplainCodeRequest(APIRequest):
         if self.end_line > len(self.code.splitlines()):
             raise ValueError("end_line is past the last line.")
         return self
+
+
+class ExplainCodeResponse(BaseModel):
+    summary: str
+    explanation: list[CodeExplanationLine]
+    issues: list[CodeIssue]
+    suggested_code: str
+    time_complexity: str
+    space_complexity: str
 
 
 class QuizRequest(APIRequest):

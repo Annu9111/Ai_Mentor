@@ -445,6 +445,16 @@ def test_syllabus_and_quiz_reject_empty_or_oversized_inputs(
     provider_mock.assert_not_called()
 
 
+CODE_REPLY = {
+    "summary": "",
+    "explanation": [],
+    "issues": [],
+    "suggested_code": "",
+    "time_complexity": "",
+    "space_complexity": "",
+}
+
+
 def line_range_payload(newline="\n", trailing=False, **extra):
     code = newline.join(f"x{i} = {i}" for i in range(1, 11))
     if trailing:
@@ -456,7 +466,7 @@ def line_range_payload(newline="\n", trailing=False, **extra):
 @pytest.mark.parametrize("trailing", [False, True])
 @pytest.mark.parametrize(("start", "end"), [(4, 7), (5, 5), (8, 10)])
 def test_line_range_is_accepted(client, monkeypatch, newline, trailing, start, end):
-    monkeypatch.setattr(provider_manager, "explain_code", lambda data: {"ok": True})
+    monkeypatch.setattr(provider_manager, "explain_code", lambda data: CODE_REPLY)
     payload = line_range_payload(newline, trailing, start_line=start, end_line=end)
     assert client.post("/explain-code", json=payload).status_code == 200
 
@@ -486,13 +496,12 @@ def test_line_range_invalid_is_rejected(client, monkeypatch, bad_range):
 @pytest.mark.parametrize("selected", [True, False])
 def test_line_range_reaches_provider(monkeypatch, provider_name, mode, selected):
     from backend.schemas.lessons import ExplainCodeRequest
-    from backend.services.providers.base import EXPLAIN_CODE_REQUIRED_KEYS
 
     sent = {}
 
     def fake_complete(system_instruction, user_data, **_kwargs):
         sent.update(prompt=system_instruction, data=user_data)
-        return dict.fromkeys(EXPLAIN_CODE_REQUIRED_KEYS, "")
+        return CODE_REPLY
 
     provider = getattr(provider_manager, provider_name)
     monkeypatch.setattr(provider, "_complete_json", fake_complete)
